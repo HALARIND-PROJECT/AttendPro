@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>AttendPro Enterprise v6.7</title>
+<title>AttendPro Enterprise v6.8</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
@@ -427,7 +427,7 @@ function Login({sysUsers,emps,onLogin}){
       h('div',{style:{textAlign:'center',marginBottom:22}},
         h('div',{style:{width:54,height:54,background:'linear-gradient(135deg,#2563eb,#7c3aed)',borderRadius:15,display:'flex',alignItems:'center',justifyContent:'center',fontSize:26,fontWeight:900,color:'#fff',margin:'0 auto 12px',boxShadow:'0 4px 14px rgba(37,99,235,.32)'}},'A'),
         h('div',{style:{fontSize:20,fontWeight:800,letterSpacing:'-.5px'}},'AttendPro Enterprise'),
-        h('div',{style:{fontSize:11,color:'var(--txt3)',marginTop:4}},'v6.7 · Attendance & OT Management')
+        h('div',{style:{fontSize:11,color:'var(--txt3)',marginTop:4}},'v6.8 · Attendance & OT Management')
       ),
       h(Field,{label:'Username or Employee ID / Payroll #'},h('input',{value:id,onChange:e=>setId(e.target.value),onKeyDown:e=>e.key==='Enter'&&go(),className:'inp',placeholder:'e.g. superadmin or EMP-01A'})),
       h(Field,{label:'PIN'},
@@ -446,12 +446,25 @@ function Login({sysUsers,emps,onLogin}){
 }
 
 /* ══════════════════════ EMPLOYEE DETAIL MODAL ══════════════════════ */
-function EmpDetailModal({emp,att,hcodes,ot2Cats,contractors,selMonth,onClose,onSave,canEdit}){
+function EmpDetailModal({emp,att,hcodes,ot2Cats,contractors,selMonth,onClose,onSave,canEdit,ensureMonthLoaded}){
   const[activeTab,setActiveTab]=useState('month');
   const[localEmp,setLocalEmp]=useState({...emp});
   const[localAtt,setLocalAtt]=useState(att[emp.id]||{});
   const[editDate,setEditDate]=useState(null);
   const[viewMonth,setViewMonth]=useState(selMonth);
+
+  // Fetch the month being viewed if not already cached, and fold any newly
+  // arrived Firestore records into the local editing snapshot — without
+  // ever overwriting a day the user has already opened/edited locally.
+  useEffect(()=>{ if(ensureMonthLoaded) ensureMonthLoaded(viewMonth); },[viewMonth]);
+  useEffect(()=>{
+    const fresh=att[emp.id]||{};
+    setLocalAtt(prev=>{
+      const merged={...prev};
+      for(const ds in fresh){ if(!(ds in merged)) merged[ds]=fresh[ds]; }
+      return merged;
+    });
+  },[att,emp.id]);
   const[newShiftEntry,setNewShiftEntry]=useState({from:td(),shift:'DAY'});
   const[newDed,setNewDed]=useState({label:'',hours:0,applyFrom:viewMonth,applyTo:viewMonth});
 
@@ -882,7 +895,7 @@ function Attendance({emps,att,setAtt,curUser,showToast,hcodes,ot2Cats,selMonth,s
   );
 }
 /* ══════════════════════ EMPLOYEES with clickable name ══════════════════════ */
-function Employees({emps,setEmps,att,setAtt,curUser,showToast,depts,setDepts,contractors,hcodes,ot2Cats,selMonth}){
+function Employees({emps,setEmps,att,setAtt,curUser,showToast,depts,setDepts,contractors,hcodes,ot2Cats,selMonth,ensureMonthLoaded}){
   const[tab,setTab]=useState('list');
   const[search,setSearch]=useState('');
   const[fSt,setFSt]=useState('all');const[fD,setFD]=useState('ALL');const[fC,setFC]=useState('ALL');
@@ -950,7 +963,10 @@ function Employees({emps,setEmps,att,setAtt,curUser,showToast,depts,setDepts,con
 
   function saveDetail(updatedEmp,updatedAtt){
     setEmps(p=>p.map(e=>e.id===updatedEmp.id?updatedEmp:e));
-    setAtt(p=>({...p,[updatedEmp.id]:updatedAtt}));
+    // Merge (not replace) — updatedAtt only contains months the modal has
+    // fetched/edited this session; merging preserves any other months of
+    // this employee already held in memory from elsewhere in the app.
+    setAtt(p=>({...p,[updatedEmp.id]:{...(p[updatedEmp.id]||{}),...updatedAtt}}));
     showToast('Employee saved');
   }
 
@@ -1059,7 +1075,7 @@ function Employees({emps,setEmps,att,setAtt,curUser,showToast,depts,setDepts,con
       h('div',{style:{display:'flex',gap:8,marginTop:4}},h('button',{onClick:addEmp,disabled:!newE.id||!newE.name,className:'btn btn-primary',style:{flex:1,opacity:newE.id&&newE.name?1:.4}},'Add Employee'),h('button',{onClick:()=>setAddOpen(false),className:'btn btn-ghost'},'Cancel'))
     ),
 
-    detailEmp&&h(EmpDetailModal,{emp:detailEmp,att,hcodes,ot2Cats,contractors,selMonth,onClose:()=>setDetailEmp(null),onSave:saveDetail,canEdit})
+    detailEmp&&h(EmpDetailModal,{emp:detailEmp,att,hcodes,ot2Cats,contractors,selMonth,onClose:()=>setDetailEmp(null),onSave:saveDetail,canEdit,ensureMonthLoaded})
   );
 }
 
@@ -1584,30 +1600,40 @@ function SyncBar({dbReady,syncing,syncError,dbConnected}){
    (ap_attendance/2026-01, ap_attendance/2026-02, ...). Each month document
    only holds that month's records, keeping it small and safely under any
    Firestore limit regardless of how many years of data accumulate. */
-function splitAttByMonth(att){
+/* ── Attendance storage: one Firestore document PER EMPLOYEE PER MONTH,
+   with that month's records stored as a JSON STRING (not a nested map).
+   Firestore auto-indexes every field inside a stored MAP — with thousands
+   of nested date keys across many employees this is what previously threw
+   "too many index entries for entity". A STRING value is indexed as ONE
+   field no matter how much JSON it contains, so this document shape is
+   permanently immune to that error — for any number of employees or years
+   of history — without needing any Firestore Console configuration. */
+function attDocId(empId,month){
+  // Firestore doc IDs can't contain '/'; sanitize just in case.
+  return String(empId).replace(/\//g,'_')+'__'+month;
+}
+function splitAttByEmpMonth(att){
   // att shape: { empId: { 'YYYY-MM-DD': {...record} } }
-  // returns: { 'YYYY-MM': { empId: { 'YYYY-MM-DD': {...record} } } }
-  const byMonth={};
+  // returns: { 'empId__YYYY-MM': { empId, month, records:{date:record,...} } }
+  const out={};
   for(const empId in att){
     const dates=att[empId]||{};
     for(const dateStr in dates){
-      const month=dateStr.slice(0,7); // 'YYYY-MM'
-      if(!byMonth[month])byMonth[month]={};
-      if(!byMonth[month][empId])byMonth[month][empId]={};
-      byMonth[month][empId][dateStr]=dates[dateStr];
+      const month=dateStr.slice(0,7);
+      const key=attDocId(empId,month);
+      if(!out[key])out[key]={empId,month,records:{}};
+      out[key].records[dateStr]=dates[dateStr];
     }
   }
-  return byMonth;
+  return out;
 }
-function mergeAttMonths(monthDocs){
-  // monthDocs: array of {month, data} → merges back into one att object
+function mergeAttDocs(docs){
+  // docs: array of {empId, records} → merges back into one att object
   const merged={};
-  monthDocs.forEach(({data})=>{
-    if(!data)return;
-    for(const empId in data){
-      if(!merged[empId])merged[empId]={};
-      Object.assign(merged[empId], data[empId]);
-    }
+  docs.forEach(({empId,records})=>{
+    if(!empId||!records)return;
+    if(!merged[empId])merged[empId]={};
+    Object.assign(merged[empId], records);
   });
   return merged;
 }
@@ -1617,8 +1643,8 @@ function App(){
   const[depts,setDepts]=useState(INIT_DEPTS);
   const[hcodes,setHcodes]=useState(INIT_HCODES);
   const[ot2Cats,setOt2Cats]=useState(OT2_CATS_INIT);
-  const[emps,setEmps]=useState([]); // starts empty — populated live from Firestore
-  const[att,setAtt]=useState({}); // starts empty — populated live from Firestore
+  const[emps,setEmps]=useState(()=>genEmps(INIT_DEPTS));
+  const[att,setAtt]=useState(()=>genAtt(genEmps(INIT_DEPTS),INIT_HCODES));
   const[sysUsers,setSysUsers]=useState(INIT_SYS_USERS);
   const[logs,setLogs]=useState([]);
   const[user,setUser]=useState(null);
@@ -1629,14 +1655,16 @@ function App(){
   const tRef=useRef(null);
 
   // ══════════════════════════════════════════════════
-  // FIRESTORE SYNC — month-split attendance storage
+  // FIRESTORE SYNC — per-employee-per-month attendance
+  // storage (JSON-string documents, lazy-loaded by month)
   // ══════════════════════════════════════════════════
   const[dbReady,setDbReady]=useState(false);
   const[syncing,setSyncing]=useState(false);
   const[syncError,setSyncError]=useState(null);
   const[dbConnected,setDbConnected]=useState(!!window.__db);
   const saveTimers=useRef({});
-  const lastSavedAttMonths=useRef({}); // tracks last-saved JSON per month to skip no-op writes
+  const lastSavedAtt=useRef({});   // key: 'empId__YYYY-MM' → last-saved JSON, skips no-op writes
+  const loadedMonths=useRef(new Set()); // months already fetched from Firestore this session
 
   // ── Generic single-document save (emps, sysUsers, contractors, depts, hcodes, ot2Cats, logs)
   function fsSave(col,id,data){
@@ -1652,23 +1680,26 @@ function App(){
     },800);
   }
 
-  // ── Attendance save: split by month, only write months that actually changed
+  // ── Attendance save: one doc per employee per month, records as a JSON
+  //    string (never a nested map) so Firestore can never throw the
+  //    "too many index entries" error again, regardless of data volume.
   function fsSaveAttendance(attData){
     const db=window.__db;
     if(!db)return;
     clearTimeout(saveTimers.current['att_debounce']);
     saveTimers.current['att_debounce']=setTimeout(()=>{
-      const byMonth=splitAttByMonth(attData);
-      const months=Object.keys(byMonth);
-      if(months.length===0)return;
+      const byKey=splitAttByEmpMonth(attData);
+      const keys=Object.keys(byKey);
+      if(keys.length===0)return;
       setSyncing(true);setSyncError(null);
-      const writes=months.map(month=>{
-        const json=JSON.stringify(byMonth[month]);
-        if(lastSavedAttMonths.current[month]===json){
-          return Promise.resolve('skip'); // unchanged — skip write, saves quota
+      const writes=keys.map(key=>{
+        const {empId,month,records}=byKey[key];
+        const json=JSON.stringify(records);
+        if(lastSavedAtt.current[key]===json){
+          return Promise.resolve('skip'); // unchanged since last save — no write, saves quota
         }
-        return db.collection('ap_attendance').doc(month).set({v:byMonth[month],t:Date.now()})
-          .then(()=>{lastSavedAttMonths.current[month]=json;});
+        return db.collection('ap_attendance').doc(key).set({empId,month,v:json,t:Date.now()})
+          .then(()=>{lastSavedAtt.current[key]=json;});
       });
       Promise.all(writes)
         .then(()=>{setSyncing(false);setSyncError(null);})
@@ -1676,7 +1707,40 @@ function App(){
     },800);
   }
 
-  // ── LOAD ALL DATA from Firestore on first mount
+  // ── Lazy-load one month's attendance for ALL employees (only fetches
+  //    from Firestore once per month per session; safe to call repeatedly).
+  function ensureMonthLoaded(month){
+    const db=window.__db;
+    if(!db||!month||loadedMonths.current.has(month))return;
+    loadedMonths.current.add(month);
+    db.collection('ap_attendance').where('month','==',month).get()
+      .then(snap=>{
+        const docs=snap.docs.map(d=>{
+          const data=d.data();
+          let records={};
+          try{records=JSON.parse(data.v||'{}');}catch(e){records={};}
+          lastSavedAtt.current[d.id]=data.v;
+          return {empId:data.empId,records};
+        });
+        if(docs.length>0){
+          setAtt(prev=>{
+            const merged={...prev};
+            docs.forEach(({empId,records})=>{
+              merged[empId]={...(merged[empId]||{}),...records};
+            });
+            return merged;
+          });
+          console.log('[AttendPro] Loaded '+month+' attendance ('+docs.length+' employee record(s))');
+        }
+      })
+      .catch(e=>{
+        loadedMonths.current.delete(month); // allow retry
+        setSyncError(e.message);
+        console.error('[AttendPro] Month load error:',e.message);
+      });
+  }
+
+  // ── LOAD config + employees on mount, then the currently selected month's attendance
   useEffect(()=>{
     const db=window.__db;
     if(!db){console.warn('[AttendPro] Firestore not available — using local data');setDbReady(true);setDbConnected(false);return;}
@@ -1690,8 +1754,7 @@ function App(){
       db.collection('ap_config').doc('hcodes').get(),
       db.collection('ap_config').doc('ot2Cats').get(),
       db.collection('ap_config').doc('logs').get(),
-      db.collection('ap_attendance').get(), // all month documents
-    ]).then(([eSnap,uSnap,cSnap,dSnap,hSnap,oSnap,lSnap,attSnap])=>{
+    ]).then(([eSnap,uSnap,cSnap,dSnap,hSnap,oSnap,lSnap])=>{
       if(eSnap.exists && eSnap.data().v){setEmps(eSnap.data().v);console.log('[AttendPro] Loaded employees from Firestore');}
       else{console.log('[AttendPro] No employees in Firestore — using seed data');}
       if(uSnap.exists && uSnap.data().v){setSysUsers(uSnap.data().v);}
@@ -1700,25 +1763,19 @@ function App(){
       if(hSnap.exists && hSnap.data().v){setHcodes(hSnap.data().v);}
       if(oSnap.exists && oSnap.data().v){setOt2Cats(oSnap.data().v);}
       if(lSnap.exists && lSnap.data().v){setLogs(lSnap.data().v);}
-
-      // Merge month-split attendance documents back into one att object
-      const monthDocs=attSnap.docs.map(d=>({month:d.id,data:d.data().v}));
-      if(monthDocs.length>0){
-        const mergedAtt=mergeAttMonths(monthDocs);
-        setAtt(mergedAtt);
-        monthDocs.forEach(({month,data})=>{lastSavedAttMonths.current[month]=JSON.stringify(data);});
-        console.log('[AttendPro] Loaded attendance from Firestore ('+monthDocs.length+' month document(s))');
-      } else {
-        console.log('[AttendPro] No attendance data in Firestore — using seed data');
-      }
       setDbReady(true);
-      console.log('[AttendPro] ✅ All data loaded from Firestore');
+      console.log('[AttendPro] ✅ Config & employees loaded from Firestore');
+      ensureMonthLoaded(selMonth); // load only the month currently in view
     }).catch(e=>{
       console.error('[AttendPro] Load error:',e.message);
       setSyncError(e.message);setDbConnected(false);
       setDbReady(true); // still show app with local data
     });
   },[]);
+
+  // ── Whenever the selected month changes anywhere in the app, make sure
+  //    that month's attendance has been fetched (no-op if already cached).
+  useEffect(()=>{ if(dbReady) ensureMonthLoaded(selMonth); },[selMonth,dbReady]);
 
   // ── SAVE each state to Firestore whenever it changes (skip first render)
   const isFirstRender=useRef(true);
@@ -1765,7 +1822,7 @@ function App(){
       h('div',{style:{display:'flex',alignItems:'center',gap:9}},
         h('button',{onClick:()=>setSidebarOpen(p=>!p),style:{background:'none',border:'none',fontSize:18,cursor:'pointer',color:'var(--txt2)',padding:'4px 6px',borderRadius:6,lineHeight:1}},sidebarOpen?'◀':'▶'),
         h('div',{style:{width:30,height:30,background:'linear-gradient(135deg,#2563eb,#7c3aed)',borderRadius:8,display:'flex',alignItems:'center',justifyContent:'center',fontSize:15,fontWeight:900,color:'#fff',boxShadow:'0 2px 8px rgba(37,99,235,.28)'}},'A'),
-        h('div',null,h('div',{style:{fontWeight:800,fontSize:13,letterSpacing:'-.3px'}},'AttendPro Enterprise'),h('div',{style:{fontSize:9,color:'var(--txt3)'}},'v6.7 · 2026–2030'),h('div',{style:{fontSize:9,color:window.__db?'#059669':'#dc2626',fontWeight:700,marginTop:1}},window.__db?'☁ Cloud sync ON':'⚠ Local only'))
+        h('div',null,h('div',{style:{fontWeight:800,fontSize:13,letterSpacing:'-.3px'}},'AttendPro Enterprise'),h('div',{style:{fontSize:9,color:'var(--txt3)'}},'v6.8 · 2026–2030'),h('div',{style:{fontSize:9,color:window.__db?'#059669':'#dc2626',fontWeight:700,marginTop:1}},window.__db?'☁ Cloud sync ON':'⚠ Local only'))
       ),
       h('div',{style:{display:'flex',alignItems:'center',gap:10}},
         h('div',{style:{fontSize:10,color:'var(--txt3)',display:'flex',gap:10}},h('span',null,'OT-1 >'+OT1_THR+'h ×1.5'),h('span',null,'OT-2 ×2 manual'),h('span',null,emps.length+'/1000')),
@@ -1799,10 +1856,10 @@ function App(){
       ),
       /* Main Content */
       h('main',{className:'main'},
-        view==='dashboard'&&h(Dashboard,{emps,att,selMonth,setSelMonth,hcodes,depts,setView}),
+        view==='dashboard'&&h(Dashboard,{emps,att,selMonth,setSelMonth,hcodes,depts,setView,ensureMonthLoaded}),
         view==='attendance'&&h(Attendance,{emps,att,setAtt:setAttLogged,curUser:user,showToast,hcodes,ot2Cats,selMonth,setSelMonth}),
         view==='ot'&&h(OTRegister,{emps,att,selMonth,setSelMonth,hcodes,ot2Cats}),
-        view==='employees'&&h(Employees,{emps,setEmps,att,setAtt,curUser:user,showToast,depts,setDepts,contractors,hcodes,ot2Cats,selMonth}),
+        view==='employees'&&h(Employees,{emps,setEmps,att,setAtt,curUser:user,showToast,depts,setDepts,contractors,hcodes,ot2Cats,selMonth,ensureMonthLoaded}),
         view==='export'&&h(ExportView,{emps,att,selMonth,setSelMonth,hcodes,ot2Cats,contractors,curUser:user,showToast}),
         view==='settings'&&isSA&&h(Settings,{hcodes,setHcodes,ot2Cats,setOt2Cats,depts,setDepts,contractors,setContractors,emps,setEmps,sysUsers,setSysUsers,curUser:user,showToast}),
         view==='audit'&&h(AuditLog,{logs,setLogs,curUser:user})
