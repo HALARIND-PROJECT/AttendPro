@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>AttendPro Enterprise v6.8</title>
+<title>AttendPro Enterprise v6.9</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
@@ -427,7 +427,7 @@ function Login({sysUsers,emps,onLogin}){
       h('div',{style:{textAlign:'center',marginBottom:22}},
         h('div',{style:{width:54,height:54,background:'linear-gradient(135deg,#2563eb,#7c3aed)',borderRadius:15,display:'flex',alignItems:'center',justifyContent:'center',fontSize:26,fontWeight:900,color:'#fff',margin:'0 auto 12px',boxShadow:'0 4px 14px rgba(37,99,235,.32)'}},'A'),
         h('div',{style:{fontSize:20,fontWeight:800,letterSpacing:'-.5px'}},'AttendPro Enterprise'),
-        h('div',{style:{fontSize:11,color:'var(--txt3)',marginTop:4}},'v6.8 · Attendance & OT Management')
+        h('div',{style:{fontSize:11,color:'var(--txt3)',marginTop:4}},'v6.9 · Attendance & OT Management')
       ),
       h(Field,{label:'Username or Employee ID / Payroll #'},h('input',{value:id,onChange:e=>setId(e.target.value),onKeyDown:e=>e.key==='Enter'&&go(),className:'inp',placeholder:'e.g. superadmin or EMP-01A'})),
       h(Field,{label:'PIN'},
@@ -1667,44 +1667,50 @@ function App(){
   const loadedMonths=useRef(new Set()); // months already fetched from Firestore this session
 
   // ── Generic single-document save (emps, sysUsers, contractors, depts, hcodes, ot2Cats, logs)
+  function fsWriteNow(col,id,data){
+    const db=window.__db;
+    if(!db)return Promise.resolve();
+    setSyncing(true);setSyncError(null);
+    return db.collection(col).doc(id).set(data)
+      .then(()=>{setSyncing(false);setSyncError(null);})
+      .catch(e=>{setSyncing(false);setSyncError(e.message);console.error('[AttendPro] Save error:',e.message);});
+  }
   function fsSave(col,id,data){
     const db=window.__db;
     if(!db)return;
     const key=col+'_'+id;
     clearTimeout(saveTimers.current[key]);
-    saveTimers.current[key]=setTimeout(()=>{
-      setSyncing(true);setSyncError(null);
-      db.collection(col).doc(id).set(data)
-        .then(()=>{setSyncing(false);setSyncError(null);})
-        .catch(e=>{setSyncing(false);setSyncError(e.message);console.error('[AttendPro] Save error:',e.message);});
-    },800);
+    saveTimers.current[key]=setTimeout(()=>fsWriteNow(col,id,data),800);
   }
 
   // ── Attendance save: one doc per employee per month, records as a JSON
   //    string (never a nested map) so Firestore can never throw the
   //    "too many index entries" error again, regardless of data volume.
+  function fsWriteAttendanceNow(attData){
+    const db=window.__db;
+    if(!db)return Promise.resolve();
+    const byKey=splitAttByEmpMonth(attData);
+    const keys=Object.keys(byKey);
+    if(keys.length===0)return Promise.resolve();
+    setSyncing(true);setSyncError(null);
+    const writes=keys.map(key=>{
+      const {empId,month,records}=byKey[key];
+      const json=JSON.stringify(records);
+      if(lastSavedAtt.current[key]===json){
+        return Promise.resolve('skip'); // unchanged since last save — no write, saves quota
+      }
+      return db.collection('ap_attendance').doc(key).set({empId,month,v:json,t:Date.now()})
+        .then(()=>{lastSavedAtt.current[key]=json;});
+    });
+    return Promise.all(writes)
+      .then(()=>{setSyncing(false);setSyncError(null);})
+      .catch(e=>{setSyncing(false);setSyncError(e.message);console.error('[AttendPro] Attendance save error:',e.message);});
+  }
   function fsSaveAttendance(attData){
     const db=window.__db;
     if(!db)return;
     clearTimeout(saveTimers.current['att_debounce']);
-    saveTimers.current['att_debounce']=setTimeout(()=>{
-      const byKey=splitAttByEmpMonth(attData);
-      const keys=Object.keys(byKey);
-      if(keys.length===0)return;
-      setSyncing(true);setSyncError(null);
-      const writes=keys.map(key=>{
-        const {empId,month,records}=byKey[key];
-        const json=JSON.stringify(records);
-        if(lastSavedAtt.current[key]===json){
-          return Promise.resolve('skip'); // unchanged since last save — no write, saves quota
-        }
-        return db.collection('ap_attendance').doc(key).set({empId,month,v:json,t:Date.now()})
-          .then(()=>{lastSavedAtt.current[key]=json;});
-      });
-      Promise.all(writes)
-        .then(()=>{setSyncing(false);setSyncError(null);})
-        .catch(e=>{setSyncing(false);setSyncError(e.message);console.error('[AttendPro] Attendance save error:',e.message);});
-    },800);
+    saveTimers.current['att_debounce']=setTimeout(()=>fsWriteAttendanceNow(attData),800);
   }
 
   // ── Lazy-load one month's attendance for ALL employees (only fetches
@@ -1723,20 +1729,63 @@ function App(){
           return {empId:data.empId,records};
         });
         if(docs.length>0){
-          setAtt(prev=>{
-            const merged={...prev};
-            docs.forEach(({empId,records})=>{
-              merged[empId]={...(merged[empId]||{}),...records};
-            });
-            return merged;
-          });
+          applyLoadedRecords(docs);
           console.log('[AttendPro] Loaded '+month+' attendance ('+docs.length+' employee record(s))');
+        } else {
+          // Nothing found in the new per-employee-month format — fall back
+          // to the older single-document-per-month format used by earlier
+          // versions, so previously-saved data is never invisible after
+          // an update. Any data found this way is auto-migrated forward.
+          loadOldFormatMonth(month);
         }
       })
       .catch(e=>{
         loadedMonths.current.delete(month); // allow retry
         setSyncError(e.message);
         console.error('[AttendPro] Month load error:',e.message);
+      });
+  }
+
+  function applyLoadedRecords(docs){
+    setAtt(prev=>{
+      const merged={...prev};
+      docs.forEach(({empId,records})=>{
+        merged[empId]={...(merged[empId]||{}),...records};
+      });
+      return merged;
+    });
+  }
+
+  // ── Backward compatibility: read data saved by earlier AttendPro
+  //    versions (one document per month, holding ALL employees as a
+  //    nested map) and migrate it into the current per-employee-per-month
+  //    JSON-string format so it becomes visible again and stays safe from
+  //    the Firestore index-entry limit going forward.
+  function loadOldFormatMonth(month){
+    const db=window.__db;
+    if(!db)return;
+    db.collection('ap_attendance').doc(month).get()
+      .then(oldSnap=>{
+        if(!oldSnap.exists)return; // truly no data for this month — normal
+        const oldData=oldSnap.data();
+        const nested=oldData&&oldData.v;
+        if(!nested||typeof nested!=='object')return;
+        const docs=Object.keys(nested).map(empId=>({empId,records:nested[empId]||{}}));
+        if(docs.length===0)return;
+        applyLoadedRecords(docs);
+        console.log('[AttendPro] Recovered '+month+' from legacy format ('+docs.length+' employee record(s)) — migrating forward...');
+        // Migrate: write each employee's month under the new safe format.
+        docs.forEach(({empId,records})=>{
+          const key=attDocId(empId,month);
+          const json=JSON.stringify(records);
+          db.collection('ap_attendance').doc(key).set({empId,month,v:json,t:Date.now()})
+            .then(()=>{lastSavedAtt.current[key]=json;})
+            .catch(e=>console.error('[AttendPro] Migration write error:',e.message));
+        });
+      })
+      .catch(e=>{
+        // Old-format doc may legitimately not exist — not a real error.
+        console.log('[AttendPro] No legacy data for '+month+' either — starting fresh.');
       });
   }
 
@@ -1789,6 +1838,27 @@ function App(){
   useEffect(()=>{if(isFirstRender.current)return;fsSave('ap_config','logs',{v:logs,t:Date.now()});},[logs]);
   useEffect(()=>{isFirstRender.current=false;},[]);
 
+  // ── Flush any pending debounced saves immediately — called before logout
+  //    and before the browser tab closes, so a last-second edit is never
+  //    silently lost while waiting for the normal 800ms debounce timer.
+  function flushPendingSaves(){
+    Object.keys(saveTimers.current).forEach(k=>clearTimeout(saveTimers.current[k]));
+    if(!window.__db)return;
+    fsWriteNow('ap_config','emps',{v:emps,t:Date.now()});
+    fsWriteAttendanceNow(att);
+    fsWriteNow('ap_config','sysUsers',{v:sysUsers,t:Date.now()});
+    fsWriteNow('ap_config','contractors',{v:contractors,t:Date.now()});
+    fsWriteNow('ap_config','depts',{v:depts,t:Date.now()});
+    fsWriteNow('ap_config','hcodes',{v:hcodes,t:Date.now()});
+    fsWriteNow('ap_config','ot2Cats',{v:ot2Cats,t:Date.now()});
+    fsWriteNow('ap_config','logs',{v:logs,t:Date.now()});
+  }
+  useEffect(()=>{
+    const handler=()=>{flushPendingSaves();};
+    window.addEventListener('beforeunload',handler);
+    return ()=>window.removeEventListener('beforeunload',handler);
+  });
+
 
   function showToast(msg,type='ok'){clearTimeout(tRef.current);setToast({msg,type});tRef.current=setTimeout(()=>setToast(null),3000);}
   function addLog(action,target){if(!user)return;setLogs(p=>[{id:Date.now(),ts:new Date().toISOString(),actor:user.id,action,target,module:'System'},...p.slice(0,499)]);}
@@ -1822,13 +1892,13 @@ function App(){
       h('div',{style:{display:'flex',alignItems:'center',gap:9}},
         h('button',{onClick:()=>setSidebarOpen(p=>!p),style:{background:'none',border:'none',fontSize:18,cursor:'pointer',color:'var(--txt2)',padding:'4px 6px',borderRadius:6,lineHeight:1}},sidebarOpen?'◀':'▶'),
         h('div',{style:{width:30,height:30,background:'linear-gradient(135deg,#2563eb,#7c3aed)',borderRadius:8,display:'flex',alignItems:'center',justifyContent:'center',fontSize:15,fontWeight:900,color:'#fff',boxShadow:'0 2px 8px rgba(37,99,235,.28)'}},'A'),
-        h('div',null,h('div',{style:{fontWeight:800,fontSize:13,letterSpacing:'-.3px'}},'AttendPro Enterprise'),h('div',{style:{fontSize:9,color:'var(--txt3)'}},'v6.8 · 2026–2030'),h('div',{style:{fontSize:9,color:window.__db?'#059669':'#dc2626',fontWeight:700,marginTop:1}},window.__db?'☁ Cloud sync ON':'⚠ Local only'))
+        h('div',null,h('div',{style:{fontWeight:800,fontSize:13,letterSpacing:'-.3px'}},'AttendPro Enterprise'),h('div',{style:{fontSize:9,color:'var(--txt3)'}},'v6.9 · 2026–2030'),h('div',{style:{fontSize:9,color:window.__db?'#059669':'#dc2626',fontWeight:700,marginTop:1}},window.__db?'☁ Cloud sync ON':'⚠ Local only'))
       ),
       h('div',{style:{display:'flex',alignItems:'center',gap:10}},
         h('div',{style:{fontSize:10,color:'var(--txt3)',display:'flex',gap:10}},h('span',null,'OT-1 >'+OT1_THR+'h ×1.5'),h('span',null,'OT-2 ×2 manual'),h('span',null,emps.length+'/1000')),
         h(Av,{name:user.displayName||empName(user),size:28}),
         h('div',null,h('div',{style:{fontSize:11,fontWeight:700}},user.displayName||empName(user)),rd&&h('div',{style:{fontSize:9,color:rd.color,fontWeight:600}},rd.label)),
-        h('button',{onClick:()=>{addLog('Logout',user.id);setUser(null);},className:'btn btn-ghost btn-sm'},'Logout')
+        h('button',{onClick:()=>{flushPendingSaves();addLog('Logout',user.id);setUser(null);},className:'btn btn-ghost btn-sm'},'Logout')
       )
     ),
     /* Body */
